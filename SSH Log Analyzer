@@ -1,0 +1,61 @@
+Python.analyzer.py 
+"""Flag suspicious password logins in an SSH authentication log."""
+import argparse
+import re
+from collections import defaultdict, deque
+from datetime import datetime, timedelta
+
+PATTERN = re.compile(
+    r"^(\w{3}\s+\d+ \d\d:\d\d:\d\d) \S+ sshd(?:-session)?\[\d+\]: "
+    r"(Failed|Accepted) password for (?:invalid user )?(\S+) from (\S+) port \d+"
+)
+
+
+def parse(lines):
+    """Yield (time, status, user, ip) for each password login line."""
+    for line in lines:
+        match = PATTERN.search(line)
+        if match:
+            stamp, status, user, ip = match.groups()
+            # Traditional syslog has no year, so use a fixed leap year.
+            time = datetime.strptime(f"2000 {stamp}", "%Y %b %d %H:%M:%S")
+            yield time, status, user, ip
+
+
+def analyze(events, threshold=5, minutes=10):
+    """Return alerts. Events must be in time order."""
+    window = timedelta(minutes=minutes)
+    recent = defaultdict(deque)  # ip -> times of recent failures
+    flagged = set()
+    alerts = []
+    for time, status, user, ip in events:
+        failures = recent[ip]
+        while failures and time - failures[0] > window:
+            failures.popleft()
+        if status == "Failed":
+            failures.append(time)
+            if len(failures) >= threshold and ip not in flagged:
+                flagged.add(ip)
+                alerts.append(
+                    f"BRUTE FORCE? {ip}: {len(failures)} failures within {minutes} min"
+                )
+        elif len(failures) >= threshold:
+            alerts.append(
+                f"URGENT {ip}: successful login as '{user}' after repeated failures"
+            )
+    return alerts
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("logfile", help="path to the SSH log")
+    parser.add_argument("--threshold", type=int, default=5)
+    parser.add_argument("--minutes", type=int, default=10)
+    args = parser.parse_args()
+    with open(args.logfile, errors="replace") as f:
+        alerts = analyze(parse(f), args.threshold, args.minutes)
+    print("\n".join(alerts) or "No suspicious activity found.")
+
+
+if __name__ == "__main__":
+    main()
